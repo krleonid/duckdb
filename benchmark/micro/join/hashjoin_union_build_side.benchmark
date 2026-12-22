@@ -1,0 +1,30 @@
+# name: benchmark/micro/join/hashjoin_union_build_side.benchmark
+# description: Hash join whose build side is a UNION ALL of thousands of small scans (many build-side segments)
+# group: [join]
+
+name Hash Join (union of many scans on the build side)
+group join
+
+load
+CREATE TABLE t AS SELECT range AS id, (range % 1000 + 1)::DOUBLE AS num FROM range(1000);
+CREATE VIEW v0 AS SELECT id, num FROM t;
+CREATE VIEW v1 AS SELECT id, num FROM v0 UNION ALL SELECT id + 1000, num FROM v0;
+CREATE VIEW v2 AS SELECT id, num FROM v1 UNION ALL SELECT id + 2000, num FROM v1;
+CREATE VIEW v3 AS SELECT id, num FROM v2 UNION ALL SELECT id + 4000, num FROM v2;
+CREATE VIEW v4 AS SELECT id, num FROM v3 UNION ALL SELECT id + 8000, num FROM v3;
+CREATE VIEW v5 AS SELECT id, num FROM v4 UNION ALL SELECT id + 16000, num FROM v4;
+CREATE VIEW v6 AS SELECT id, num FROM v5 UNION ALL SELECT id + 32000, num FROM v5;
+CREATE VIEW v7 AS SELECT id, num FROM v6 UNION ALL SELECT id + 64000, num FROM v6;
+CREATE VIEW v8 AS SELECT id, num FROM v7 UNION ALL SELECT id + 128000, num FROM v7;
+CREATE VIEW v9 AS SELECT id, num FROM v8 UNION ALL SELECT id + 256000, num FROM v8;
+CREATE VIEW v10 AS SELECT id, num FROM v9 UNION ALL SELECT id + 512000, num FROM v9;
+CREATE VIEW v11 AS SELECT id, num FROM v10 UNION ALL SELECT id + 1024000, num FROM v10;
+CREATE VIEW v12 AS SELECT id, num FROM v11 UNION ALL SELECT id + 2048000, num FROM v11;
+CREATE VIEW v13 AS SELECT id, num FROM v12 UNION ALL SELECT id + 4096000, num FROM v12;
+CREATE TABLE r AS SELECT range // 1000 AS a, range AS b FROM range(8192000);
+
+run
+SELECT count(*), sum(s) FROM (SELECT r.a, sum(n.num) AS s FROM r JOIN v13 n ON n.id = r.b GROUP BY r.a)
+
+result II
+8192	4100096000.0

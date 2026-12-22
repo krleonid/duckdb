@@ -2920,7 +2920,8 @@ idx_t DirectPartitionGroup::OmittedHeapBytes() const {
 	}
 
 	// Every row has the same partition key. Gather its variable columns once.
-	TupleDataChunkIterator iterator(*data, TupleDataPinProperties::UNPIN_AFTER_DONE, {0, 0}, true);
+	TupleDataChunkIterator iterator(*data, TupleDataPinProperties::UNPIN_AFTER_DONE, TupleDataChunkPosition {0, 0},
+	                                true);
 	DataChunk key_chunk;
 	data->InitializeChunk(key_chunk, omitted_columns);
 	auto &chunk_state = iterator.GetChunkState();

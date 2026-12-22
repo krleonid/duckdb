@@ -1710,13 +1710,13 @@ void JoinHashTable::InitializePointerTable(idx_t entry_idx_from, idx_t entry_idx
 	    [&](BloomFilter &filter) { filter.InitializeRange(entry_idx_from, entry_idx_to, capacity); });
 }
 
-void JoinHashTable::Finalize(idx_t chunk_idx_from, idx_t chunk_idx_to, bool parallel,
+void JoinHashTable::Finalize(const TupleDataChunkRange &chunk_range, bool parallel,
                              optional_ptr<PrefixRangeBuildStates> prefix_range_states, bool prefix_range_parallel) {
 	// Pointer table should be allocated
 	D_ASSERT(hash_map.get() || perfect_hash_table);
 
-	TupleDataChunkIterator iterator(*data_collection, TupleDataPinProperties::KEEP_EVERYTHING_PINNED, chunk_idx_from,
-	                                chunk_idx_to, false);
+	TupleDataChunkIterator iterator(*data_collection, TupleDataPinProperties::KEEP_EVERYTHING_PINNED, chunk_range,
+	                                false);
 	if (perfect_hash_table) {
 		// Perfect hash joins have one key; any Sink-built Bloom filter is already complete.
 		D_ASSERT(HasSingleEqualityKey());

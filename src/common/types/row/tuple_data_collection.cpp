@@ -180,15 +180,25 @@ void TupleDataCollection::SetPartitionIndex(const idx_t index) {
 	allocator->SetPartitionIndex(index);
 }
 
-vector<pair<idx_t, idx_t>> TupleDataCollection::GetChunkRangesForPartition(const idx_t partition_idx) const {
-	idx_t chunk_idx_start = 0;
-	vector<pair<idx_t, idx_t>> chunk_ranges;
-	for (const auto &segment : segments) {
-		const idx_t segment_partition_idx = segment->allocator->GetPartitionIndex();
-		if (partition_idx == segment_partition_idx) {
-			chunk_ranges.emplace_back(chunk_idx_start, chunk_idx_start + segment->ChunkCount());
+TupleDataChunkRange TupleDataCollection::GetChunkRange() const {
+	return {{0, 0}, {segments.size(), 0}};
+}
+
+vector<vector<TupleDataChunkRange>>
+TupleDataCollection::GetChunkRangesPerPartition(const idx_t partition_count, const idx_t max_chunks_per_range) const {
+	D_ASSERT(max_chunks_per_range > 0);
+	vector<vector<TupleDataChunkRange>> chunk_ranges(partition_count);
+	for (idx_t segment_idx = 0; segment_idx < segments.size(); segment_idx++) {
+		const auto &segment = *segments[segment_idx];
+		const auto partition_idx = segment.allocator->GetPartitionIndex();
+		if (partition_idx >= partition_count) {
+			continue;
 		}
-		chunk_idx_start += segment->ChunkCount();
+		const auto chunk_count = segment.ChunkCount();
+		for (idx_t begin = 0; begin < chunk_count; begin += max_chunks_per_range) {
+			const auto end = MinValue(begin + max_chunks_per_range, chunk_count);
+			chunk_ranges[partition_idx].push_back({{segment_idx, begin}, {segment_idx, end}});
+		}
 	}
 	return chunk_ranges;
 }
