@@ -19,6 +19,9 @@ public:
 	//! Creates a TupleDataChunkIterator that iterates over the specified DataChunk range in the TupleDataCollection
 	TupleDataChunkIterator(TupleDataCollection &collection, TupleDataPinProperties properties, idx_t chunk_idx_from,
 	                       idx_t chunk_idx_to, bool init_heap);
+	//! Creates a TupleDataChunkIterator that iterates over the specified (non-empty) range in the TupleDataCollection
+	TupleDataChunkIterator(TupleDataCollection &collection, TupleDataPinProperties properties,
+	                       const TupleDataChunkRange &range, bool init_heap);
 	//! Creates a TupleDataChunkIterator that iterates over the single DataChunk at the given position
 	TupleDataChunkIterator(TupleDataCollection &collection, TupleDataPinProperties properties,
 	                       const TupleDataChunkPosition &position, bool init_heap);

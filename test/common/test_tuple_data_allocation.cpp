@@ -210,6 +210,110 @@ TEST_CASE("Tuple data allocation accounting follows retained blocks", "[tuple_da
 	REQUIRE(first.GetBlockAllocationSize() == 0);
 }
 
+TEST_CASE("Tuple data chunk ranges visit the same chunks as chunk indices", "[tuple_data_allocation]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &buffer_manager = BufferManager::GetBufferManager(*con.context);
+	vector<LogicalType> types {LogicalType::BIGINT};
+	auto layout = make_shared_ptr<TupleDataLayout>();
+	layout->Initialize(types, TupleDataValidityType::CAN_HAVE_NULL_VALUES);
+	TupleDataCollection collection(buffer_manager, layout, MemoryTag::HASH_TABLE, nullptr, *con.context);
+
+	// One segment per source, each with its own chunk count and one of two partition indices
+	const vector<idx_t> segment_chunk_counts {1, 3, 1, 2, 1, 1, 4};
+	const idx_t partition_count = 2;
+	DataChunk chunk;
+	chunk.Initialize(Allocator::DefaultAllocator(), types);
+	vector<idx_t> chunk_partitions;
+	int64_t next_key = 0;
+	for (idx_t segment_idx = 0; segment_idx < segment_chunk_counts.size(); segment_idx++) {
+		TupleDataCollection source(buffer_manager, layout, MemoryTag::HASH_TABLE, nullptr, *con.context);
+		source.SetPartitionIndex(segment_idx % partition_count);
+		for (idx_t i = 0; i < segment_chunk_counts[segment_idx]; i++) {
+			chunk.Reset();
+			{
+				auto keys = FlatVector::Writer<int64_t>(chunk.data[0], STANDARD_VECTOR_SIZE);
+				for (idx_t row = 0; row < STANDARD_VECTOR_SIZE; row++) {
+					keys.WriteValue(next_key++);
+				}
+			}
+			chunk.CheckCardinality(STANDARD_VECTOR_SIZE);
+			source.Append(chunk);
+			chunk_partitions.push_back(segment_idx % partition_count);
+		}
+		collection.Combine(source);
+	}
+	const auto chunk_count = collection.ChunkCount();
+	REQUIRE(chunk_count == chunk_partitions.size());
+
+	// The first key of every chunk identifies it
+	const auto key_offset = layout->GetOffsets()[0];
+	auto scan = [&](TupleDataChunkIterator &iterator) {
+		vector<int64_t> first_keys;
+		do {
+			first_keys.push_back(Load<int64_t>(iterator.GetRowLocations()[0] + key_offset));
+		} while (iterator.Next());
+		REQUIRE(iterator.Done());
+		return first_keys;
+	};
+
+	vector<TupleDataChunkPosition> positions;
+	TupleDataChunkCursor cursor(collection);
+	while (cursor.Next()) {
+		positions.push_back(cursor.Position());
+	}
+	REQUIRE(positions.size() == chunk_count);
+	// The position past the last chunk
+	positions.push_back(cursor.Position());
+
+	const auto properties = TupleDataPinProperties::UNPIN_AFTER_DONE;
+	for (idx_t from = 0; from < chunk_count; from++) {
+		for (idx_t to = from + 1; to <= chunk_count; to++) {
+			TupleDataChunkIterator by_index(collection, properties, from, to, false);
+			const auto expected = scan(by_index);
+			REQUIRE(expected.size() == to - from);
+
+			TupleDataChunkIterator by_range(collection, properties,
+			                                TupleDataChunkRange {positions[from], positions[to]}, false);
+			REQUIRE(scan(by_range) == expected);
+
+			// The end may also be given as the end of the segment holding the last chunk
+			const auto &last = positions[to - 1];
+			TupleDataChunkIterator by_segment_end(
+			    collection, properties,
+			    TupleDataChunkRange {positions[from], {last.segment_index, last.chunk_index + 1}}, false);
+			REQUIRE(scan(by_segment_end) == expected);
+		}
+	}
+
+	TupleDataChunkIterator all_by_index(collection, properties, false);
+	const auto all_keys = scan(all_by_index);
+	TupleDataChunkIterator all_by_range(collection, properties, collection.GetChunkRange(), false);
+	REQUIRE(scan(all_by_range) == all_keys);
+
+	// The per-partition ranges cover every chunk of their partition once, in order
+	for (idx_t max_chunks_per_range = 1; max_chunks_per_range <= 5; max_chunks_per_range++) {
+		const auto ranges = collection.GetChunkRangesPerPartition(partition_count, max_chunks_per_range);
+		REQUIRE(ranges.size() == partition_count);
+		for (idx_t partition_idx = 0; partition_idx < partition_count; partition_idx++) {
+			vector<int64_t> expected;
+			for (idx_t chunk_idx = 0; chunk_idx < chunk_count; chunk_idx++) {
+				if (chunk_partitions[chunk_idx] == partition_idx) {
+					expected.push_back(all_keys[chunk_idx]);
+				}
+			}
+			vector<int64_t> actual;
+			for (const auto &range : ranges[partition_idx]) {
+				TupleDataChunkIterator iterator(collection, properties, range, false);
+				const auto range_keys = scan(iterator);
+				REQUIRE(range_keys.size() <= max_chunks_per_range);
+				actual.insert(actual.end(), range_keys.begin(), range_keys.end());
+			}
+			REQUIRE(actual == expected);
+		}
+	}
+}
+
 TEST_CASE("Tuple data heap reclamation crosses chunks without heap references", "[tuple_data_allocation]") {
 	struct ReclamationCase {
 		string name;

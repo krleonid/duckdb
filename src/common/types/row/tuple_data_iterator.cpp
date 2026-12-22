@@ -35,6 +35,25 @@ TupleDataChunkIterator::TupleDataChunkIterator(TupleDataCollection &collection_p
 }
 
 TupleDataChunkIterator::TupleDataChunkIterator(TupleDataCollection &collection_p, TupleDataPinProperties properties,
+                                               const TupleDataChunkRange &range, bool init_heap_p)
+    : collection(collection_p), init_heap(init_heap_p) {
+	state.pin_state.properties = properties;
+	start_segment_idx = range.begin.segment_index;
+	start_chunk_idx = range.begin.chunk_index;
+	// Done() compares positions, so the end has to be the position of a chunk, or past the last segment
+	end_segment_idx = range.end.segment_index;
+	end_chunk_idx = range.end.chunk_index;
+	while (end_segment_idx < collection.segments.size() &&
+	       end_chunk_idx >= collection.segments[end_segment_idx]->ChunkCount()) {
+		end_segment_idx++;
+		end_chunk_idx = 0;
+	}
+
+	Reset();
+	D_ASSERT(!Done());
+}
+
+TupleDataChunkIterator::TupleDataChunkIterator(TupleDataCollection &collection_p, TupleDataPinProperties properties,
                                                const TupleDataChunkPosition &position, bool init_heap_p)
     : collection(collection_p), init_heap(init_heap_p) {
 	state.pin_state.properties = properties;

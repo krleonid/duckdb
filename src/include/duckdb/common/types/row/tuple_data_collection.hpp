@@ -60,6 +60,12 @@ struct TupleDataChunkPosition {
 	idx_t chunk_index = 0;
 };
 
+//! A range of chunks within a TupleDataCollection: from "begin" up to (but excluding) "end"
+struct TupleDataChunkRange {
+	TupleDataChunkPosition begin;
+	TupleDataChunkPosition end;
+};
+
 class TupleDataCollection {
 	friend class TupleDataChunkIterator;
 	friend class TupleDataChunkCursor;
@@ -100,8 +106,11 @@ public:
 	void Unpin();
 	//! Sets the partition index of this tuple data collection
 	void SetPartitionIndex(idx_t index);
-	//! Get chunk ranges that belong to a specific partition index
-	vector<pair<idx_t, idx_t>> GetChunkRangesForPartition(idx_t partition_idx) const;
+	//! Gets the range that spans all chunks
+	TupleDataChunkRange GetChunkRange() const;
+	//! Gets the chunk ranges of every partition index, each spanning at most "max_chunks_per_range" chunks
+	vector<vector<TupleDataChunkRange>> GetChunkRangesPerPartition(idx_t partition_count,
+	                                                               idx_t max_chunks_per_range) const;
 	//! Gets the pointers to the start of every block
 	vector<data_ptr_t> GetRowBlockPointers();
 	//! Destroy blocks for an incremental chunk range, optionally bounded by row offsets within its boundary chunks.

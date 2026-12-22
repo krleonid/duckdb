@@ -10,6 +10,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/uhugeint.hpp"
 #include "duckdb/common/types/uhugeint.hpp"
+#include "duckdb/common/types/row/tuple_data_iterator.hpp"
 #include "duckdb/common/vector/dictionary_vector.hpp"
 #include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
@@ -952,18 +953,19 @@ struct JoinBuildRange {
 	idx_t end;
 };
 
-static void ExecuteHashJoinFinalizeTask(HashJoinGlobalSinkState &sink, const JoinBuildRange &chunk_range, bool parallel,
-                                        optional_ptr<PrefixRangeBuildLane> prefix_range_lane) {
+static void ExecuteHashJoinFinalizeTask(HashJoinGlobalSinkState &sink, const TupleDataChunkRange &chunk_range,
+                                        bool parallel, optional_ptr<PrefixRangeBuildLane> prefix_range_lane) {
 	optional_ptr<JoinHashTable::PrefixRangeBuildStates> prefix_range_states;
 	bool prefix_range_parallel = false;
 	if (prefix_range_lane) {
 		prefix_range_states = prefix_range_lane->GetStates(*sink.hash_table);
 		prefix_range_parallel = prefix_range_lane->task_count > 1;
 	}
-	sink.hash_table->Finalize(chunk_range.begin, chunk_range.end, parallel, prefix_range_states, prefix_range_parallel);
+	sink.hash_table->Finalize(chunk_range, parallel, prefix_range_states, prefix_range_parallel);
 }
 
 //! Event-owned ranges, consumed near their preferred CPU group before stealing.
+template <class RANGE>
 class JoinBuildQueue {
 public:
 	explicit JoinBuildQueue(idx_t partitions) : partitions(partitions), group_count(GetGroupCount()) {
@@ -973,9 +975,8 @@ public:
 		}
 	}
 
-	void Add(idx_t partition, idx_t begin, idx_t end) {
-		D_ASSERT(begin < end);
-		shards[partition * shards.size() / partitions]->ranges.push_back({begin, end});
+	void Add(idx_t partition, const RANGE &range) {
+		shards[partition * shards.size() / partitions]->ranges.push_back(range);
 		range_count++;
 	}
 
@@ -988,7 +989,7 @@ public:
 		return group * shards.size() / group_count;
 	}
 
-	bool Next(idx_t start, idx_t &pass, JoinBuildRange &range) {
+	bool Next(idx_t start, idx_t &pass, RANGE &range) {
 		for (; pass < shards.size(); pass++) {
 			auto &shard = *shards[(start + pass) % shards.size()];
 			const auto next = shard.next.fetch_add(1, std::memory_order_relaxed);
@@ -1013,7 +1014,7 @@ private:
 	}
 
 	struct alignas(64) Shard {
-		vector<JoinBuildRange> ranges;
+		vector<RANGE> ranges;
 		atomic<idx_t> next {0};
 	};
 	vector<unique_ptr<Shard>> shards;
@@ -1025,7 +1026,7 @@ private:
 class HashJoinTableInitTask : public ExecutorTask {
 public:
 	HashJoinTableInitTask(shared_ptr<Event> event_p, ClientContext &context, HashJoinGlobalSinkState &sink_p,
-	                      const PhysicalOperator &op_p, JoinBuildQueue &queue_p)
+	                      const PhysicalOperator &op_p, JoinBuildQueue<JoinBuildRange> &queue_p)
 	    : ExecutorTask(context, std::move(event_p), op_p), sink(sink_p), queue(queue_p) {
 	}
 
@@ -1047,7 +1048,7 @@ public:
 
 private:
 	HashJoinGlobalSinkState &sink;
-	JoinBuildQueue &queue;
+	JoinBuildQueue<JoinBuildRange> &queue;
 };
 
 class HashJoinTableInitEvent : public BasePipelineEvent {
@@ -1069,12 +1070,12 @@ public:
 		const idx_t entries_per_task = MaxValue(entry_count / num_threads / 4, MINIMUM_ENTRIES_PER_TASK);
 		// With unshifted buckets, partitions share the entire pointer table.
 		const auto partitions = ht.GetBucketShift() ? RadixPartitioning::NumberOfPartitions(ht.GetRadixBits()) : 1;
-		queue = make_uniq<JoinBuildQueue>(partitions);
+		queue = make_uniq<JoinBuildQueue<JoinBuildRange>>(partitions);
 		const auto partition_size = entry_count / partitions;
 		for (idx_t partition = 0; partition < partitions; partition++) {
 			const auto end = (partition + 1) * partition_size;
 			for (idx_t begin = partition * partition_size; begin < end; begin += entries_per_task) {
-				queue->Add(partition, begin, MinValue(begin + entries_per_task, end));
+				queue->Add(partition, {begin, MinValue(begin + entries_per_task, end)});
 			}
 		}
 		const auto tasks = MinValue<idx_t>(queue->Count(), sink.num_threads);
@@ -1095,13 +1096,14 @@ public:
 	static constexpr const idx_t MINIMUM_ENTRIES_PER_TASK = 131072;
 
 private:
-	unique_ptr<JoinBuildQueue> queue;
+	unique_ptr<JoinBuildQueue<JoinBuildRange>> queue;
 };
 
 class HashJoinFinalizeTask : public ExecutorTask {
 public:
-	HashJoinFinalizeTask(HashJoinGlobalSinkState &sink_p, shared_ptr<Event> event, JoinBuildQueue &queue_p,
-	                     bool parallel_p, optional_ptr<PrefixRangeBuildLane> prefix_range_lane_p = nullptr)
+	HashJoinFinalizeTask(HashJoinGlobalSinkState &sink_p, shared_ptr<Event> event,
+	                     JoinBuildQueue<TupleDataChunkRange> &queue_p, bool parallel_p,
+	                     optional_ptr<PrefixRangeBuildLane> prefix_range_lane_p = nullptr)
 	    : ExecutorTask(sink_p.context, std::move(event), sink_p.op), sink(sink_p), parallel(parallel_p),
 	      prefix_range_lane(prefix_range_lane_p), queue(queue_p) {
 	}
@@ -1109,7 +1111,7 @@ public:
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
 		const auto start = queue.StartShard();
 		idx_t pass = 0;
-		JoinBuildRange range;
+		TupleDataChunkRange range;
 		while (queue.Next(start, pass, range)) {
 			sink.context.FastInterruptCheck();
 			ExecuteHashJoinFinalizeTask(sink, range, parallel, prefix_range_lane);
@@ -1125,7 +1127,7 @@ private:
 	HashJoinGlobalSinkState &sink;
 	bool parallel;
 	optional_ptr<PrefixRangeBuildLane> prefix_range_lane;
-	JoinBuildQueue &queue;
+	JoinBuildQueue<TupleDataChunkRange> &queue;
 };
 
 class HashJoinFinalizeEvent : public BasePipelineEvent {
@@ -1142,19 +1144,18 @@ public:
 		auto &data_collection = ht.GetDataCollection();
 		const bool parallel = !FinalizeSingleThreaded(sink) && ht.GetRadixBits() != 0;
 		const auto partitions = RadixPartitioning::NumberOfPartitions(ht.GetRadixBits());
-		queue = make_uniq<JoinBuildQueue>(partitions);
+		queue = make_uniq<JoinBuildQueue<TupleDataChunkRange>>(partitions);
 		if (!parallel) {
-			queue->Add(0, 0, data_collection.ChunkCount());
+			queue->Add(0, data_collection.GetChunkRange());
 		} else {
 			const auto &current_partitions = ht.GetCurrentPartitions();
+			const auto chunk_ranges = data_collection.GetChunkRangesPerPartition(partitions, CHUNKS_PER_TASK);
 			for (idx_t partition = 0; partition < partitions; partition++) {
 				if (sink.external && !current_partitions.RowIsValidUnsafe(partition)) {
 					continue;
 				}
-				for (const auto &range : data_collection.GetChunkRangesForPartition(partition)) {
-					for (auto begin = range.first; begin < range.second; begin += CHUNKS_PER_TASK) {
-						queue->Add(partition, begin, MinValue(begin + CHUNKS_PER_TASK, range.second));
-					}
+				for (const auto &range : chunk_ranges[partition]) {
+					queue->Add(partition, range);
 				}
 			}
 		}
@@ -1182,7 +1183,7 @@ public:
 			lane = *prefix_range_lanes[0];
 			lane->task_count = 1;
 		}
-		ExecuteHashJoinFinalizeTask(sink, {0, ht.GetDataCollection().ChunkCount()}, false, lane);
+		ExecuteHashJoinFinalizeTask(sink, ht.GetDataCollection().GetChunkRange(), false, lane);
 		FinishTasks(event);
 	}
 
@@ -1254,7 +1255,7 @@ private:
 	}
 
 	vector<unique_ptr<PrefixRangeBuildLane>> prefix_range_lanes;
-	unique_ptr<JoinBuildQueue> queue;
+	unique_ptr<JoinBuildQueue<TupleDataChunkRange>> queue;
 };
 
 void HashJoinGlobalSinkState::ScheduleFinalize(Pipeline &pipeline, Event &event) {
@@ -1771,6 +1772,8 @@ public:
 	idx_t build_chunk_count;
 	idx_t build_chunk_done;
 	idx_t build_chunks_per_thread = DConstants::INVALID_INDEX;
+	//! Positioned at the chunk with index "build_chunk_idx"
+	unique_ptr<TupleDataChunkCursor> build_chunk_cursor;
 
 	//! For probe synchronization
 	atomic<idx_t> probe_chunk_count;
@@ -1798,6 +1801,7 @@ private:
 		build_chunk_count = 0;
 		build_chunk_done = 0;
 		build_chunks_per_thread = DConstants::INVALID_INDEX;
+		build_chunk_cursor.reset();
 		probe_chunk_count = 0;
 		probe_chunk_done = 0;
 		external_progress.Reset();
@@ -1839,8 +1843,8 @@ public:
 	Vector addresses;
 
 	//! Chunks assigned to this thread for building the pointer table
-	idx_t build_chunk_idx_from = DConstants::INVALID_INDEX;
-	idx_t build_chunk_idx_to = DConstants::INVALID_INDEX;
+	TupleDataChunkRange build_chunk_range;
+	idx_t build_chunk_count = 0;
 
 	//! Local scan state for probe spill
 	ColumnDataConsumerScanState probe_local_scan;
@@ -1867,8 +1871,8 @@ public:
 private:
 	void ResetState() {
 		local_stage = HashJoinSourceStage::INIT;
-		build_chunk_idx_from = DConstants::INVALID_INDEX;
-		build_chunk_idx_to = DConstants::INVALID_INDEX;
+		build_chunk_range = TupleDataChunkRange();
+		build_chunk_count = 0;
 		probe_local_scan.allocator = nullptr;
 		probe_local_scan.current_chunk_state.handles.clear();
 		probe_local_scan.current_chunk_state.properties = ColumnDataScanProperties::ALLOW_ZERO_COPY;
@@ -1983,6 +1987,8 @@ void HashJoinGlobalSourceState::PrepareBuild(HashJoinGlobalSinkState &sink) {
 	build_chunk_idx = 0;
 	build_chunk_count = data_collection.ChunkCount();
 	build_chunk_done = 0;
+	build_chunk_cursor = make_uniq<TupleDataChunkCursor>(data_collection);
+	build_chunk_cursor->Next();
 
 	if (ClientConfig::GetConfig(sink.context).verify_parallelism) {
 		build_chunks_per_thread = 1;
@@ -2039,9 +2045,13 @@ bool HashJoinGlobalSourceState::AssignTask(HashJoinGlobalSinkState &sink, HashJo
 	case HashJoinSourceStage::BUILD:
 		if (build_chunk_idx != build_chunk_count) {
 			lstate.local_stage = global_stage;
-			lstate.build_chunk_idx_from = build_chunk_idx;
-			build_chunk_idx = MinValue<idx_t>(build_chunk_count, build_chunk_idx + build_chunks_per_thread);
-			lstate.build_chunk_idx_to = build_chunk_idx;
+			lstate.build_chunk_count = MinValue<idx_t>(build_chunk_count - build_chunk_idx, build_chunks_per_thread);
+			lstate.build_chunk_range.begin = build_chunk_cursor->Position();
+			for (idx_t i = 0; i < lstate.build_chunk_count; i++) {
+				build_chunk_cursor->Next();
+			}
+			lstate.build_chunk_range.end = build_chunk_cursor->Position();
+			build_chunk_idx += lstate.build_chunk_count;
 			return true;
 		}
 		break;
@@ -2128,10 +2138,10 @@ void HashJoinLocalSourceState::ExternalBuild(HashJoinGlobalSinkState &sink, Hash
 	D_ASSERT(local_stage == HashJoinSourceStage::BUILD);
 
 	auto &ht = *sink.hash_table;
-	ht.Finalize(build_chunk_idx_from, build_chunk_idx_to, true);
+	ht.Finalize(build_chunk_range, true);
 
 	annotated_lock_guard<annotated_mutex> guard(gstate.lock);
-	gstate.build_chunk_done += build_chunk_idx_to - build_chunk_idx_from;
+	gstate.build_chunk_done += build_chunk_count;
 }
 
 void HashJoinLocalSourceState::ExternalProbe(HashJoinGlobalSinkState &sink, HashJoinGlobalSourceState &gstate,
