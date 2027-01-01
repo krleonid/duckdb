@@ -1,0 +1,351 @@
+# name: test/sql/table_function/union_tables.test
+# description: Test union_tables - scan many tables as one table
+# group: [table_function]
+
+statement ok
+CREATE TABLE t1 (i INTEGER, s VARCHAR, l INTEGER[], st STRUCT(a INTEGER, b VARCHAR));
+
+statement ok
+CREATE TABLE t2 (st STRUCT(a INTEGER, b VARCHAR), extra DOUBLE, s VARCHAR, i INTEGER, l INTEGER[]);
+
+statement ok
+CREATE TABLE t3 (i INTEGER, s VARCHAR, l INTEGER[], st STRUCT(a INTEGER, b VARCHAR));
+
+statement ok
+INSERT INTO t1 VALUES (1, 'one', [1], {'a': 1, 'b': 'x'}), (2, NULL, NULL, NULL), (3, 'three', [3, 3, 3], {'a': 3, 'b': NULL});
+
+statement ok
+INSERT INTO t2 VALUES ({'a': 10, 'b': 'y'}, 0.5, 'ten', 10, [10]), (NULL, 1.5, 'eleven', 11, []);
+
+# columns are matched by name, an empty table adds nothing
+query IIII
+SELECT * FROM union_tables(['t1', 't2', 't3']) ORDER BY i
+----
+1	one	[1]	{'a': 1, 'b': x}
+2	NULL	NULL	NULL
+3	three	[3, 3, 3]	{'a': 3, 'b': NULL}
+10	ten	[10]	{'a': 10, 'b': y}
+11	eleven	[]	NULL
+
+# same result as the UNION ALL
+query IIII
+SELECT * FROM union_tables(['t1', 't2', 't3'])
+EXCEPT ALL
+(SELECT i, s, l, st FROM t1 UNION ALL SELECT i, s, l, st FROM t2 UNION ALL SELECT i, s, l, st FROM t3)
+----
+
+query IIII
+(SELECT i, s, l, st FROM t1 UNION ALL SELECT i, s, l, st FROM t2 UNION ALL SELECT i, s, l, st FROM t3)
+EXCEPT ALL
+SELECT * FROM union_tables(['t1', 't2', 't3'])
+----
+
+# a table can be scanned more than once
+query I
+SELECT count(*) FROM union_tables(['t1', 't2', 't1'])
+----
+8
+
+# explicit columns, in the given order
+query II
+SELECT * FROM union_tables(['t2', 't1'], columns := ['s', 'i']) ORDER BY i
+----
+one	1
+NULL	2
+three	3
+ten	10
+eleven	11
+
+query I
+SELECT extra FROM union_tables(['t2'], columns := ['EXTRA']) ORDER BY extra
+----
+0.5
+1.5
+
+# table ids
+query III
+SELECT table_id, i, s FROM union_tables(['t1', 't2', 't3'], table_ids := [100, 200, 300]) ORDER BY i
+----
+100	1	one
+100	2	NULL
+100	3	three
+200	10	ten
+200	11	eleven
+
+query II
+SELECT table_id, count(*) FROM union_tables(['t1', 't2', 't3'], table_ids := [100, 200, 300]) GROUP BY ALL ORDER BY ALL
+----
+100	3
+200	2
+
+query I
+SELECT table_id FROM union_tables(['t1', 't2'], columns := ['i'], table_ids := [7, -7]) ORDER BY i
+----
+7
+7
+7
+-7
+-7
+
+# filters on the table columns and on the table id
+query II
+SELECT table_id, i FROM union_tables(['t1', 't2'], table_ids := [100, 200]) WHERE i >= 3 ORDER BY i
+----
+100	3
+200	10
+200	11
+
+query II
+SELECT table_id, i FROM union_tables(['t1', 't2'], table_ids := [100, 200]) WHERE table_id = 200 ORDER BY i
+----
+200	10
+200	11
+
+query I
+SELECT i FROM union_tables(['t1', 't2'], table_ids := [100, 200]) WHERE table_id = 100 AND i > 1 ORDER BY i
+----
+2
+3
+
+query I
+SELECT s FROM union_tables(['t1', 't2'], table_ids := [100, 200]) WHERE table_id IN (100, 200) AND i IN (2, 10) ORDER BY i
+----
+NULL
+ten
+
+query I
+SELECT count(*) FROM union_tables(['t1', 't2'], table_ids := [100, 200]) WHERE table_id > 200
+----
+0
+
+query I
+SELECT st.a FROM union_tables(['t1', 't2']) WHERE st.b IS NOT NULL ORDER BY ALL
+----
+1
+10
+
+query I
+SELECT i FROM union_tables(['t1', 't2']) WHERE s LIKE 't%' ORDER BY i
+----
+3
+10
+
+query I
+SELECT count(*) FROM union_tables(['t1', 't2']) WHERE s IS NULL
+----
+1
+
+# joins and limits
+query III
+SELECT u.table_id, u.i, ids.name
+FROM union_tables(['t1', 't2'], table_ids := [100, 200]) u JOIN (VALUES (200, 'second')) ids(id, name) ON u.table_id = ids.id
+ORDER BY u.i
+----
+200	10	second
+200	11	second
+
+query II
+SELECT table_id, i FROM union_tables(['t1', 't2'], table_ids := [100, 200]) ORDER BY table_id DESC, i DESC LIMIT 3
+----
+200	11
+200	10
+100	3
+
+query I
+SELECT count(*) FROM (SELECT * FROM union_tables(['t1', 't2']) LIMIT 4)
+----
+4
+
+# prepared statement and CTE that is read twice
+statement ok
+PREPARE q AS
+WITH u AS (SELECT * FROM union_tables(['t1', 't2'], table_ids := [100, 200]) WHERE i > $1)
+SELECT a.table_id, a.i, b.s FROM u a JOIN u b ON a.i = b.i ORDER BY a.i
+
+query III
+EXECUTE q(2)
+----
+100	3	three
+200	10	ten
+200	11	eleven
+
+statement ok
+INSERT INTO t3 VALUES (42, 'new', [4, 2], NULL);
+
+query III
+EXECUTE q(10)
+----
+200	11	eleven
+
+# rows of the transaction and deleted rows
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t1 VALUES (1000, 'local', NULL, NULL);
+
+statement ok
+DELETE FROM t2 WHERE i = 10;
+
+query I
+SELECT i FROM union_tables(['t1', 't2', 't3']) WHERE i >= 10 ORDER BY i
+----
+11
+42
+1000
+
+statement ok
+ROLLBACK
+
+query I
+SELECT i FROM union_tables(['t1', 't2', 't3']) WHERE i >= 10 ORDER BY i
+----
+10
+11
+42
+
+# tables of other schemas and databases
+statement ok
+CREATE SCHEMA s1;
+
+statement ok
+CREATE TABLE s1.t1 (i INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO s1.t1 VALUES (-1, 'schema');
+
+statement ok
+ATTACH '{TEST_DIR}/union_tables_other.db' AS other;
+
+statement ok
+CREATE TABLE other.t1 AS SELECT -2 AS i, 'database' AS s;
+
+statement ok
+CREATE TABLE "my table" AS SELECT -3 AS i, 'quoted' AS s;
+
+query II
+SELECT i, s FROM union_tables(['s1.t1', 'other.t1', 'other.main.t1', '"my table"', 'main.t3'], columns := ['i', 's']) ORDER BY i
+----
+-3	quoted
+-2	database
+-2	database
+-1	schema
+42	new
+
+# many tables with more rows than a vector
+statement ok
+CREATE TABLE big0 AS SELECT range AS i, 'row ' || range AS s FROM range(5000);
+
+statement ok
+CREATE TABLE big1 AS SELECT range AS i, 'row ' || range AS s FROM range(5000, 12000);
+
+statement ok
+CREATE TABLE big2 AS SELECT range AS i, 'row ' || range AS s FROM range(12000, 12001);
+
+query IIII
+SELECT table_id, count(*), min(i), max(s)
+FROM union_tables(['big0', 'big1', 'big2', 'big0'], table_ids := [0, 1, 2, 3])
+GROUP BY ALL ORDER BY ALL
+----
+0	5000	0	row 999
+1	7000	5000	row 9999
+2	1	12000	row 12000
+3	5000	0	row 999
+
+query II
+SELECT table_id, i FROM union_tables(['big0', 'big1', 'big2'], table_ids := [0, 1, 2]) WHERE i IN (4999, 5000, 12000) ORDER BY i
+----
+0	4999
+1	5000
+2	12000
+
+query II
+SELECT count(*), sum(u.i)
+FROM union_tables(['big0', 'big1', 'big2'], table_ids := [0, 1, 2]) u JOIN range(11990, 12010) r ON u.i = r.range
+----
+11	131945
+
+query I
+SELECT s FROM union_tables(['big0', 'big1', 'big2']) ORDER BY i DESC LIMIT 2
+----
+row 12000
+row 11999
+
+# errors
+statement error
+SELECT * FROM union_tables([]::VARCHAR[])
+----
+at least one table is required
+
+statement error
+SELECT * FROM union_tables(NULL::VARCHAR[])
+----
+"tables" cannot be NULL
+
+statement error
+SELECT * FROM union_tables(['t1', NULL])
+----
+"tables" cannot contain NULL
+
+statement error
+SELECT * FROM union_tables(['t1', 'does_not_exist'])
+----
+does_not_exist
+
+statement error
+SELECT * FROM union_tables(['t1', 's1.t1'])
+----
+table "t1" does not have a column named "l"
+
+statement error
+SELECT * FROM union_tables(['t1'], columns := ['nope'])
+----
+table "t1" does not have a column named "nope"
+
+statement error
+SELECT * FROM union_tables(['t1'], columns := NULL::VARCHAR[])
+----
+"columns" cannot be NULL
+
+statement error
+SELECT * FROM union_tables(['t1', 't2'], table_ids := [1])
+----
+got 2 tables, but 1 table_ids
+
+statement error
+SELECT * FROM union_tables(['t1', 't2'], table_ids := [1, NULL])
+----
+"table_ids" cannot contain NULL
+
+statement ok
+CREATE TABLE other_type (i BIGINT, s VARCHAR);
+
+statement error
+SELECT * FROM union_tables(['other_type', 't1'], columns := ['i', 's'])
+----
+column "i" has type INTEGER in table "t1", but type BIGINT in table "other_type"
+
+statement ok
+CREATE TABLE generated (i INTEGER, s VARCHAR GENERATED ALWAYS AS (i::VARCHAR));
+
+statement error
+SELECT * FROM union_tables(['generated'])
+----
+is a generated column
+
+statement ok
+CREATE VIEW v1 AS SELECT * FROM t1;
+
+statement error
+SELECT * FROM union_tables(['v1'])
+----
+v1
+
+# the prepared statement no longer works when one of its tables is dropped
+statement ok
+DROP TABLE t2;
+
+statement error
+EXECUTE q(2)
+----
+t2
