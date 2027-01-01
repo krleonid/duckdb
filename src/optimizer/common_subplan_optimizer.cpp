@@ -934,6 +934,8 @@ private:
 		unique_ptr<LogicalOperator> &parent;
 		const idx_t depth;
 		optional_ptr<const PlanSignature> signature;
+		//! Whether the subplan scans a table that no other operator of the plan scans
+		bool has_unshared_scan = false;
 	};
 
 	struct StackNode {
@@ -1042,6 +1044,8 @@ private:
 			root = root.get()->children[0];
 		}
 
+		const auto table_scan_counts = CountTableScans(*root.get());
+
 		// Recurse through query plan using stack-based recursion
 		arena_vector<StackNode> stack(state.allocator);
 		stack.emplace_back(root);
@@ -1066,8 +1070,16 @@ private:
 			if (!RefersToSameObject(current.op, root.get())) {
 				// We have all child information for this operator now, compute signature
 				D_ASSERT(operator_infos.find(current.op) != operator_infos.end());
-				auto &signature = operator_infos.find(current.op)->second.signature;
-				signature = CreatePlanSignature(current.op);
+				auto &op_info = operator_infos.find(current.op)->second;
+				op_info.has_unshared_scan = IsUnsharedScan(*current.op, table_scan_counts);
+				for (auto &child : current.op->children) {
+					op_info.has_unshared_scan |= operator_infos.find(child)->second.has_unshared_scan;
+				}
+				auto &signature = op_info.signature;
+				if (!op_info.has_unshared_scan) {
+					// a subplan with an unshared scan cannot match any other subplan
+					signature = CreatePlanSignature(current.op);
+				}
 
 				// Add to subplans (if we got actually got a signature)
 				if (signature) {
@@ -1108,6 +1120,35 @@ private:
 			// Done with current
 			stack.pop_back();
 		}
+	}
+
+	using table_scan_counts_t = reference_map_t<const TableCatalogEntry, idx_t>;
+
+	static table_scan_counts_t CountTableScans(const LogicalOperator &root) {
+		table_scan_counts_t result;
+		vector<reference<const LogicalOperator>> pending {root};
+		while (!pending.empty()) {
+			auto &op = pending.back().get();
+			pending.pop_back();
+			if (op.type == LogicalOperatorType::LOGICAL_GET) {
+				auto table = op.Cast<LogicalGet>().GetTable();
+				if (table) {
+					result[*table]++;
+				}
+			}
+			for (auto &child : op.children) {
+				pending.push_back(*child);
+			}
+		}
+		return result;
+	}
+
+	static bool IsUnsharedScan(const LogicalOperator &op, const table_scan_counts_t &table_scan_counts) {
+		if (op.type != LogicalOperatorType::LOGICAL_GET) {
+			return false;
+		}
+		auto table = op.Cast<LogicalGet>().GetTable();
+		return table && table_scan_counts.at(*table) == 1;
 	}
 
 	void FilterSubplans(const subplan_stats_map_t &subplan_stats) {

@@ -1,4 +1,5 @@
 #include "duckdb/function/table/table_scan.hpp"
+#include "duckdb/function/table/union_tables.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/function/table_function_input.hpp"
 #include "duckdb/storage/table/index_entry.hpp"
@@ -740,7 +741,8 @@ public:
 #ifdef DUCKDB_DEBUG_ASYNC_SINK_SOURCE
 		{
 			AsyncResult test_result;
-			if (AsyncResult::TryGenerateTestResult(test_result) && data_p.HandleBlocked(context, test_result)) {
+			if (AsyncResult::TryGenerateTestResult(context, test_result) &&
+			    data_p.HandleBlocked(context, test_result)) {
 				return;
 			}
 		}
@@ -1287,6 +1289,7 @@ void TableScanFunction::RegisterFunction(BuiltinFunctions &set) {
 
 void BuiltinFunctions::RegisterTableScanFunctions() {
 	TableScanFunction::RegisterFunction(*this);
+	UnionTablesFunction::RegisterFunction(*this);
 }
 
 } // namespace duckdb
